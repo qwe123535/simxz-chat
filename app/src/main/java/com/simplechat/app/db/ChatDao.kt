@@ -97,9 +97,22 @@ interface ConversationDao {
      *
      * 为什么同名要靠标题而不是 id：同一条会话换个设备、或者隔一次导出，id 就变了，
      * 而标题是用户认得出的那个"同一个对话"。
+     *
+     * ⚠️ 标题**不是**身份。两个人各写一个「周末计划」，标题一样、内容毫无关系。
+     * 所以覆盖模式要的是 [findIdsByTitle] 拿全量候选，再用首条提问核对；
+     * 这个只取最早一条的重载留给"标题本身唯一"的场合。
      */
     @Query("SELECT id FROM conversations WHERE title = :title ORDER BY createdAt ASC LIMIT 1")
     suspend fun findIdByTitle(title: String): String?
+
+    /**
+     * 同名会话的**全部** id（按创建时间升序）。
+     *
+     * 覆盖同名必须先看清"同名"到底有几条：只有一条时它是天然候选，
+     * 有两条以上时**必须**靠内容核对，否则删谁都是猜。
+     */
+    @Query("SELECT id FROM conversations WHERE title = :title ORDER BY createdAt ASC")
+    suspend fun findIdsByTitle(title: String): List<String>
 
     /** 导入（覆盖模式）用。会话删除会级联清掉消息 / 预设挂载 / 摘要。 */
     @Query("DELETE FROM conversations")
@@ -484,6 +497,22 @@ interface MessageDao {
     @Query("SELECT * FROM messages")
     suspend fun getAllRaw(): List<MessageEntity>
 
+    /**
+     * 会话的**首条提问**（截到 [cap] 字符），没有用户消息时返回 null。
+     *
+     * 用来核对"同名"是不是"同一条"：标题会撞，第一句话基本不会。
+     * 只取一条、只取开头 —— 这条查询在导入每条会话时都会跑一次，
+     * 不能把几兆的正文整段拖进内存。
+     */
+    @Query(
+        """
+        SELECT substr(content, 1, :cap) FROM messages
+        WHERE conversationId = :conversationId AND role = 'user'
+        ORDER BY createdAt ASC, id ASC LIMIT 1
+        """,
+    )
+    suspend fun firstUserContent(conversationId: String, cap: Int): String?
+
     @Query("SELECT id FROM messages WHERE id = :id")
     suspend fun findExistingId(id: String): String?
 
@@ -581,6 +610,20 @@ interface DraftDao {
     /** 验收 / 诊断用。 */
     @Query("SELECT COUNT(*) FROM drafts")
     suspend fun count(): Int
+
+    /**
+     * 有**正文**草稿的会话 id —— 抽屉里那个「有草稿」黄点读它。
+     *
+     * 两处刻意收窄：
+     * - 排除 `''`（[DraftEntity.NewConversation]）：那是「新对话」还没建会话时的 key，
+     *   它没有会话行可挂点；
+     * - 只认 `text`，不认 `title`：`title` 是「新对话」的待用标题，不是草稿正文。
+     *
+     * `trim` 之后再判长度：只剩空格的输入框在用户眼里是空的，
+     * 给它挂个黄点等于骗人。
+     */
+    @Query("SELECT conversationId FROM drafts WHERE conversationId != '' AND length(trim(text)) > 0")
+    fun observeWithText(): Flow<List<String>>
 }
 /**
  * 落盘图片的引用表（见 [AttachmentRefEntity]）。

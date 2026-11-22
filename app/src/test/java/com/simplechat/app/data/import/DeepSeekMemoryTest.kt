@@ -23,6 +23,32 @@ class DeepSeekMemoryTest {
         assertEquals(DeepSeekHistory.parsedMessage(Json.parseToJsonElement(raw).jsonObject), readDeepSeekMessage(JsonStream(StringReader(raw))))
     }
 
+    /**
+     * 流式读取器与整对象解析必须产出**完全相同**的时间线。
+     *
+     * 导入真正走的是流式读取器，而测试读的是 `parsedMessage` —— 两边规则分叉的话，
+     * 测试全绿、用户导入却没有搜索步骤。所以这条等价性要单独钉住。
+     */
+    @Test
+    fun `streaming reader builds the same timeline as whole-object parsing`() {
+        val raw = """{"id":7,"parent_id":6,"role":"ASSISTANT","status":"FINISHED","inserted_at":"2026-11-11T02:33:30.000Z","fragments":[
+            {"type":"THINK","content":"先想想","elapsed_secs":7},
+            {"type":"TOOL_SEARCH","queries":["天气","气温"],"status":"FINISHED","results":[
+                {"url":"https://a.com/1","title":"甲","snippet":"摘要甲","published_at":"2026-11-01T00:00:00.000Z","site_name":"甲站","site_icon":"https://a.com/i.png"}]},
+            {"type":"TOOL_IMAGE_SEARCH","status":"FINISHED","results":[
+                {"title":"一只猫","source_page_url":"https://d.com/cat","snippet":"猫","site_name":"丁站","published_at":"2026-09-01T00:00:00.000Z"}]},
+            {"type":"TOOL_OPEN","status":"FINISHED","url":"https://b.com/p","title":"乙页","published_at":"2026-10-01T00:00:00.000Z"},
+            {"type":"TOOL_FIND","status":"NO_RESULT","pattern":"结局"},
+            {"type":"READ_LINK","results":[{"url":"https://c.com/x","title":"丙","signature":"sig-9"}]},
+            {"type":"RESPONSE","content":"晴"}
+        ]}"""
+        val expected = DeepSeekHistory.parsedMessage(Json.parseToJsonElement(raw).jsonObject)
+        val actual = readDeepSeekMessage(JsonStream(StringReader(raw)))
+        assertEquals(expected, actual)
+        // 顺带确认这条消息确实造出了时间线（不然上面的相等是"两边都空"的相等）
+        assertEquals(11, actual!!.timeline.size)
+    }
+
     @Test
     fun `first pass skips a very large field without capturing the message`() {
         val source = object : java.io.Reader() {

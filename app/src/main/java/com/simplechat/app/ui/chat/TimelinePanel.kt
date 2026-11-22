@@ -208,8 +208,13 @@ private fun SearchStep(step: TimelineStep.Search, onOpenSources: (List<SourceRef
             step.status == ToolStatus.WIP -> {
                 val prefix = stringResource(R.string.search_intro)
                 val query = step.queries.firstOrNull()
+                // 图搜没有查询词（归档里就没这个字段），文案要能自报家门，别显示成"搜索中…"
+                val idle = stringResource(
+                    if (isImageSearchKind(step.kind)) R.string.search_image_searching
+                    else R.string.search_searching,
+                )
                 Text(
-                    text = if (query != null) "$prefix $query" else stringResource(R.string.search_searching),
+                    text = if (query != null) "$prefix $query" else idle,
                     style = ProcessTextStyle,
                     color = colors.processText,
                 )
@@ -245,7 +250,11 @@ private fun SearchStep(step: TimelineStep.Search, onOpenSources: (List<SourceRef
 @Composable
 private fun searchSummary(step: TimelineStep.Search): String {
     val count = step.sources.size
-    return if (isDeepSearchKind(step.kind)) {
+    /*
+     * 「已阅读 N 个网页」只适合"模型自己翻过这几页"的普通搜索；
+     * 边想边搜与图搜给出的是**召回**（它没逐页读），所以用「搜索到 N 个网页」。
+     */
+    return if (isDeepSearchKind(step.kind) || isImageSearchKind(step.kind)) {
         stringResource(if (count == 1) R.string.search_found_one else R.string.search_found_many, count)
     } else {
         stringResource(if (count == 1) R.string.search_read_one else R.string.search_read_many, count)

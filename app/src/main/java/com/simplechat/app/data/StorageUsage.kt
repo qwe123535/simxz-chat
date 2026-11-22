@@ -103,6 +103,84 @@ object StorageUsage {
             .mapNotNull { it.path?.takeIf { path -> path.isNotBlank() } }
             .toSet()
 
+    // ── 启动期孤儿回收 ────────────────────────────────────────
+
+    /**
+     * 两次启动期回收之间至少隔多久。
+     *
+     * 回收本身要把**全部**消息的附件列读一遍，这在几千条会话的库上是实打实的 IO。
+     * 孤儿文件只会在"进程在删除中途被杀"这种极端情况下产生，攒着不会坏事 ——
+     * 所以七天一次足够，不值得每次冷启动都扫。
+     */
+    private const val SweepIntervalMs = 7L * 24 * 60 * 60 * 1000
+
+    /**
+     * 文件至少要多旧才允许被当成孤儿删掉。
+     *
+     * 这一条是**防误删**的：导入时先落盘、后登记引用，中间有一个窗口期 ——
+     * 此刻正在导入的那张图，文件在、引用还没写进库。给它一小时的宽限，
+     * 那个窗口期里启动的任何一次回收都不会碰到它。
+     */
+    private const val SweepMinAgeMs = 60L * 60 * 1000
+
+    private const val SweepPrefs = "storage_gc"
+    private const val SweepPrefsKey = "last_sweep_at"
+
+    /**
+     * 启动期回收**没人引用的落盘图片**（`TODO.md` 里「落盘图片没有启动期 GC」）。
+     *
+     * 正常删除路径（[ChatRepository.deleteConversations]）会连文件一起清；
+     * 但进程在删除中途被杀时，库里的引用没了、文件还在 —— 它们永远不会再被显示，
+     * 却一直占着空间，而且用户点「清理」才想得起来。
+     *
+     * 只删 `filesDir/attachments/` 下**超过一小时未被修改**且**没有任何消息引用**的文件：
+     * 不碰数据库、不碰仍在引用的图、不碰刚落盘还在登记的图。
+     *
+     * 返回释放的字节数；没到间隔或没有可删的就返回 0。
+     *
+     * [database] 是**懒取**的：节流没到就不该碰数据库 —— 打开 Room 是有成本的，
+     * 而绝大多数冷启动都会在第一步就返回。
+     */
+    suspend fun sweepOrphans(
+        context: Context,
+        database: () -> AppDatabase,
+        now: Long = System.currentTimeMillis(),
+    ): Long = withContext(Dispatchers.IO) {
+        val prefs = context.getSharedPreferences(SweepPrefs, Context.MODE_PRIVATE)
+        val last = prefs.getLong(SweepPrefsKey, 0L)
+        if (!sweepDue(last, now)) return@withContext 0L
+
+        val referenced = referencedNames(context, database())
+        var freed = 0L
+        attachmentDir(context).listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            if (!sweepable(file.name, file.lastModified(), referenced, now)) return@forEach
+            val size = file.length()
+            if (file.delete()) freed += size
+        }
+        prefs.edit().putLong(SweepPrefsKey, now).apply()
+        freed
+    }
+
+    /**
+     * 该不该扫。
+     *
+     * [last] 是上次扫完的时间戳，0 表示从没扫过（新装 / 清过数据）。
+     * **时钟回拨**（用户手动改时间、换时区后系统时间倒退）会让 `last > now`：
+     * 此时如果按 `now - last < interval` 算，差值变成负数，就永远等不到下一次扫描。
+     * 所以 `last > now` 一律当作"该扫了"。
+     */
+    internal fun sweepDue(last: Long, now: Long): Boolean = last <= 0L || last > now || now - last >= SweepIntervalMs
+
+    /**
+     * 这个文件能不能删。
+     *
+     * 三个条件缺一不可：不在引用集合里、不是刚落的盘、名字不是空。
+     * 抽成纯函数是为了能测 —— 这里判错的后果是**删掉用户还在用的图片**。
+     */
+    internal fun sweepable(name: String, lastModified: Long, referenced: Set<String>, now: Long): Boolean =
+        name.isNotBlank() && name !in referenced && now - lastModified >= SweepMinAgeMs
+
     private fun attachmentDir(context: Context): File = File(context.filesDir, "attachments")
 
     /** 数据库本体 + `-wal` / `-shm` 边车文件。 */

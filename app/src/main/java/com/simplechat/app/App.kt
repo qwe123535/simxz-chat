@@ -45,6 +45,19 @@ class App : Application() {
                 container.settingsStore.migrateApiProfiles()
             }.onFailure { android.util.Log.w("SimpleChat/Settings", "Configuration migration failed: ${it.javaClass.simpleName}") }
         }
+
+        /*
+         * 启动期回收没人引用的落盘图片。
+         *
+         * 正常删除会连文件一起清，但进程在删除中途被杀时会留下"引用没了、文件还在"
+         * 的残渣 —— 它们永远不再被显示，却一直占空间（`TODO.md` 记着这条）。
+         * 放在 IO 协程里、且自身有七天一次的节流，所以不影响冷启动：
+         * 绝大多数启动只读一个时间戳就返回。
+         */
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { com.simplechat.app.data.StorageUsage.sweepOrphans(this@App) { container.database } }
+                .onFailure { android.util.Log.w("SimpleChat/Storage", "Orphan sweep failed: ${it.javaClass.simpleName}") }
+        }
     }
 }
 

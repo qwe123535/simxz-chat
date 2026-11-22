@@ -129,6 +129,9 @@ class ChatViewModel(
             settingsStore.incognitoIds.collect { incognitoIds = it }
         }
         viewModelScope.launch {
+            repository.observeDraftConversations().collect { draftConversations = it }
+        }
+        viewModelScope.launch {
             val stored = repository.findDraftTitle(DraftEntity.NewConversation)
             pendingTitle = stored
             if (currentConversationId == null && currentConversationTitle == null) {
@@ -225,6 +228,15 @@ class ChatViewModel(
 
     /** 本次运行期间生成失败过的会话（抽屉里的黄点）。 */
     var failedConversations by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    /**
+     * 有**未发送草稿正文**的会话（抽屉里的第二个黄点，见 [ConversationStatus.DRAFT]）。
+     *
+     * 从库里流过来，不是内存快照：草稿本身是落库的，两边同源才不会出现
+     * 「输入框空了、点还挂着」。切会话、打字、清空都会自然地把这个集合刷新。
+     */
+    var draftConversations by mutableStateOf<Set<String>>(emptySet())
         private set
 
     /** 收藏的消息 id，与设置里的那份保持一致。 */
@@ -701,6 +713,12 @@ class ChatViewModel(
         currentConversationId = id
         // 点开 = 看过了，绿点撤掉
         if (id in unseenDone) unseenDone = unseenDone - id
+        /*
+         * 失败黄点也一并撤掉：点开就看得见那条红字与重试按钮，
+         * 列表上再挂一个"出过错"的标记只会一直烂在那里 —— 它没有任何自动消失的时机，
+         * 而用户重试成功之后更没理由还留着。
+         */
+        if (id in failedConversations) failedConversations = failedConversations - id
         // 换会话 = 换一轮上下文：上一轮的用量与缓存命中率不再适用
         lastUsage = null
         // 标题立刻开始观察；下面那句清空只是防止旧标题残留一帧
@@ -2306,6 +2324,10 @@ class ChatViewModel(
                 if (status == MessageStatus.DONE) {
                     if (conversationId != currentConversationId) {
                         unseenDone = unseenDone + conversationId
+                    }
+                    // 这一轮成功了：之前那次的失败标记到此为止
+                    if (conversationId in failedConversations) {
+                        failedConversations = failedConversations - conversationId
                     }
                 } else if (status == MessageStatus.ERROR) {
                     failedConversations = failedConversations + conversationId

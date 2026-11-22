@@ -202,11 +202,68 @@ enum class ImportMode {
      *
      * 判同名看标题而不是 id：同一条会话换台设备、或隔一次导出，id 就变了，
      * 而标题才是用户认得出的"同一个对话"。
+     *
+     * ⚠️ **标题会撞。** 两个人各写一个「周末计划」是完全正常的，标题一样、内容无关。
+     * 早先只看标题，于是导入一份备份会把本机那条不相干的对话删掉，而且没有任何提示。
+     * 现在还要核对**首条提问的开头**（[openingMatches]）：同名且开头相同才算同一条；
+     * 同名但内容不同的，本机那条留着，导入的这条作为新会话落库。
      */
     REPLACE_SAME,
 
     /** 同名新命名：本机已有同名会话时，导入的这条改名「…（副本 N）」并换新 id，两条并存。 */
     RENAME,
+}
+
+/**
+ * 判断"同名"的两条会话是不是**同一条**时，比对开头多少个字符。
+ *
+ * 120 个字足够区分"两个人都叫《周末计划》"这种撞名，又不至于因为
+ * 用户后来编辑了第一句话的结尾而认不出来 —— 导入只比**前缀**，不比全文。
+ */
+internal const val SameConversationProbeChars = 120
+
+/**
+ * 两条会话的**首条提问**看起来是不是同一句（前缀比对，纯函数，有单测）。
+ *
+ * ### 为什么标题不够
+ *
+ * 「覆盖同名」原本只看标题。标题是用户随手起的，两个人各写一个「周末计划」
+ * 就会撞 —— 于是导入一次备份，本机那条不相干的对话被删掉，界面上只表现为
+ * "会话少了一条"，没有任何报错。这是 `TODO.md` 里记着的已知问题。
+ *
+ * 第一句话是**内容**，不是标签：撞名的两条会话几乎不可能用同一句话开头。
+ * 所以用"标题相同 **且** 开头相同"当身份，比单看标题稳得多。
+ *
+ * 任一边拿不到正文时返回 `true`（按同名处理）：那说明这条会话还没有用户消息，
+ * 或者来源格式给不出正文 —— 此时"同名"仍是唯一可用的证据，
+ * 拒绝覆盖反而会让用户重复导入出一堆空会话。
+ */
+internal fun openingMatches(incoming: String?, existing: String?): Boolean {
+    val a = normalizeOpening(incoming)
+    val b = normalizeOpening(existing)
+    if (a.isEmpty() || b.isEmpty()) return true
+    val n = minOf(a.length, b.length, SameConversationProbeChars)
+    return a.regionMatches(0, b, 0, n)
+}
+
+/** 折叠空白再取前 [SameConversationProbeChars] 个字：换行/缩进差异不该算成"不同的两句话"。 */
+private fun normalizeOpening(text: String?): String {
+    if (text.isNullOrBlank()) return ""
+    val folded = StringBuilder(SameConversationProbeChars)
+    var pendingSpace = false
+    for (char in text) {
+        if (char.isWhitespace()) {
+            pendingSpace = folded.isNotEmpty()
+            continue
+        }
+        if (pendingSpace) {
+            folded.append(' ')
+            pendingSpace = false
+        }
+        folded.append(char)
+        if (folded.length >= SameConversationProbeChars) break
+    }
+    return folded.toString().trim()
 }
 
 /**

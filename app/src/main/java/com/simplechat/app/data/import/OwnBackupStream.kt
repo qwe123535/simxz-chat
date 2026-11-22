@@ -5,6 +5,7 @@ import com.simplechat.app.data.BackupFile
 import com.simplechat.app.data.BackupMessage
 import com.simplechat.app.data.BackupPreset
 import com.simplechat.app.data.ImportFailure
+import com.simplechat.app.data.SameConversationProbeChars
 import com.simplechat.app.data.Attachment
 import com.simplechat.app.data.Attachments
 import com.simplechat.app.data.backupJson
@@ -59,6 +60,13 @@ internal class OwnBackupStream private constructor(
     private fun openSession(file: File): ImportSession {
         val createdImages = linkedSetOf<String>()
         var count = 0
+        /*
+         * 首条用户提问的开头 —— 「覆盖同名」要靠它核对"同名"是不是"同一条"。
+         *
+         * 在**扫描这一遍**顺手取，不额外多读一次文件：这一遍本来就要把每条消息
+         * 完整走一遍数条数，只是把第一条用户消息的开头多留 120 个字。
+         */
+        var opening: String? = null
         val fields = linkedMapOf<String, kotlinx.serialization.json.JsonElement>()
         file.reader(Charsets.UTF_8).buffered().use { reader ->
             val stream = JsonStream(reader)
@@ -67,12 +75,16 @@ internal class OwnBackupStream private constructor(
                 val name = stream.fieldName()
                 if (name == "messages") {
                     stream.beginArray()
-                    while (stream.hasNextArrayElement()) { stream.skipValue(); count++ }
+                    while (stream.hasNextArrayElement()) {
+                        val probe = readOpeningProbe(stream, want = opening == null)
+                        if (opening == null && probe != null) opening = probe
+                        count++
+                    }
                 } else fields[name] = readField(stream)
             }
         }
         val header = backupJson.decodeFromJsonElement(BackupConversation.serializer(), JsonObject(fields))
-        return ImportSession(header, expectedMessages = count, discard = {
+        return ImportSession(header, expectedMessages = count, opening = opening, discard = {
             createdImages.forEach { naming.discardImage?.invoke(it) }
         }) { sink ->
             file.reader(Charsets.UTF_8).buffered().use { reader ->
@@ -89,6 +101,28 @@ internal class OwnBackupStream private constructor(
                 }
             }
         }
+    }
+
+    /**
+     * 只走一遍结构，顺便取"这条是不是用户消息、正文开头是什么"。
+     *
+     * [want] 为 false（已经拿到了）时退化成 [JsonStream.skipValue]：
+     * 一次扫描里最多只解一条消息的正文，其余照旧只做结构跳过。
+     */
+    private fun readOpeningProbe(stream: JsonStream, want: Boolean): String? {
+        if (!want) { stream.skipValue(); return null }
+        var role: String? = null
+        var head: String? = null
+        stream.beginObject()
+        while (stream.hasNextField()) {
+            when (stream.fieldName()) {
+                "role" -> role = stream.textValue()
+                // 只要开头 120 个字，超出的照读不误、只是不留
+                "content" -> head = stream.textValue(SameConversationProbeChars)
+                else -> stream.skipValue()
+            }
+        }
+        return head?.takeIf { role == "user" && it.isNotBlank() }
     }
 
     private fun readMessage(stream: JsonStream, createdImages: MutableSet<String>): BackupMessage {

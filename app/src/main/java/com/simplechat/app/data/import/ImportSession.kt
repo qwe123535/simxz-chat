@@ -29,6 +29,16 @@ internal class ImportSession(
     val header: BackupConversation,
     val expectedMessages: Int? = null,
     val repairedMessages: Int = 0,
+    /**
+     * **首条用户提问**的开头（[com.simplechat.app.data.SameConversationProbeChars] 个字以内）。
+     *
+     * 「覆盖同名」要靠它核对身份：标题会撞（两个人都叫《周末计划》），
+     * 第一句话基本不会。这里是"边读边写"的抽象，消息还没读出来就要决定删不删本机那条，
+     * 所以由来源在扫描阶段顺手带一段出来，而不是等 `forEachMessage` 走完。
+     *
+     * `null` = 来源给不出正文（空会话 / 格式没有正文字段），判重退回"只看标题"。
+     */
+    val opening: String? = null,
     val discard: () -> Unit = {},
     private val emitMessages: suspend (sink: suspend (BackupMessage) -> Unit) -> Unit,
 ) {

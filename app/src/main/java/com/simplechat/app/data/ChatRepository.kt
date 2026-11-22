@@ -94,6 +94,16 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
 
     fun observePresets(): Flow<List<Preset>> = presets.observeAll().map { list -> list.map { it.toUi() } }
 
+    /**
+     * 有草稿正文的会话 id —— 抽屉里的「有草稿」黄点读它。
+     *
+     * 走库流而不是内存快照：草稿本来就是**落库**的（进程被杀也不丢），
+     * 从库里读等于让"黄点"和"真的还有字"永远同源，不会出现
+     * "输入框已经空了、黄点还挂着"这种对不上的状态。
+     */
+    fun observeDraftConversations(): Flow<Set<String>> =
+        drafts.observeWithText().map { it.toSet() }
+
     suspend fun createConversation(
         mode: ConversationMode,
         provider: String,
@@ -1463,7 +1473,12 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
                 for (conversation in conversationsSeq) {
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     block(ImportSession(conversation.copy(messages = emptyList()),
-                        expectedMessages = conversation.messages.size) { sink ->
+                        expectedMessages = conversation.messages.size,
+                        // 首条提问：覆盖同名时用来核对"同名"到底是不是同一条
+                        opening = conversation.messages
+                            .firstOrNull { it.role == "user" }
+                            ?.content
+                            ?.take(SameConversationProbeChars)) { sink ->
                         conversation.messages.forEach { sink(it) }
                     })
                 }
@@ -1664,7 +1679,7 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
         protectedIds: Set<String> = emptySet(),
         createdPaths: MutableSet<String>,
     ): StreamedOutcome {
-        val prepared = prepareConversation(session.header, mode, titles, protectedIds)
+        val prepared = prepareConversation(session.header, mode, titles, protectedIds, session.opening)
             ?: return StreamedOutcome(skipped = true, targetId = session.header.id)
         val conversation = prepared.conversation
         val remapId = prepared.remapId
@@ -1731,12 +1746,16 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
      *
      * 抽出来是因为两条链路（常规备份的分批事务、DeepSeek 的逐条流式）都要它 ——
      * 各写一遍的话，"同名怎么处理"迟早会在其中一条上分叉。
+     *
+     * @param opening 这条会话首条用户提问的开头，用于核对"同名"是不是"同一条"
+     *   （见 [openingMatches]）。`null` 表示来源给不出正文，退回只看标题。
      */
     private suspend fun prepareConversation(
         raw: BackupConversation,
         mode: ImportMode,
         titles: MutableSet<String>,
         protectedIds: Set<String> = emptySet(),
+        opening: String? = null,
     ): PreparedConversation? {
         var conversation = raw
         var remapId: ((String) -> String)? = null
@@ -1748,10 +1767,28 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
             }
 
             ImportMode.REPLACE_SAME -> {
-                // 同名 = 同一条会话：先删旧的（消息 / 预设挂载 / 摘要靠外键级联）
-                val clash = conversations.findExistingId(conversation.id)
-                    ?: conversations.findIdByTitle(conversation.title)
+                /*
+                 * 覆盖同名 = 同一条会话：先删旧的（消息 / 预设挂载 / 摘要靠外键级联）。
+                 *
+                 * **但"同名"不等于"同一条"。** 早先这里只看标题，于是两个人各写一个
+                 * 《周末计划》时，导入一份备份会把本机那条不相干的对话删掉 ——
+                 * 界面上只表现为"会话少了一条"，连报错都没有（`TODO.md` 记着这条）。
+                 *
+                 * 现在分两级判定：
+                 * ① id 撞上 → 同一个 id 就是同一条，直接覆盖，不必再看内容；
+                 * ② 标题撞上 → 还要**开头对上**才算同一条。同名但内容不同的那些
+                 *    一律留着，本次导入作为新会话落库（宁可多一条，不可少一条）。
+                 */
                 check(conversation.id !in protectedIds) { "Duplicate source conversation id: ${conversation.id}" }
+                val sameId = conversations.findExistingId(conversation.id)
+                val clash = if (sameId != null) {
+                    sameId
+                } else {
+                    conversations.findIdsByTitle(conversation.title).firstOrNull { candidate ->
+                        candidate !in protectedIds &&
+                            openingMatches(opening, messages.firstUserContent(candidate, SameConversationProbeChars))
+                    }
+                }
                 if (clash != null && clash !in protectedIds) {
                     deleteConversationRecords(clash)
                     titles.remove(conversation.title)

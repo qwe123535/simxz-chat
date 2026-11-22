@@ -7,6 +7,8 @@ import com.simplechat.app.data.Attachment
 import com.simplechat.app.data.BackupConversation
 import com.simplechat.app.data.BackupMessage
 import com.simplechat.app.data.ImportFailure
+import com.simplechat.app.net.ReplyBlock
+import com.simplechat.app.net.WebSource
 import java.io.Reader
 import java.io.StringReader
 import java.io.ByteArrayInputStream
@@ -22,7 +24,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
@@ -60,11 +65,18 @@ import kotlinx.serialization.json.longOrNull
  *
  * ### 刻意不导的内容
  *
- * - `TIP` / `CONTENT_RISK` / `PARTIAL_FILE_READ` / `TOOL_IMAGE_SEARCH`：纯展示提示，无信息量；
- * - `TOOL_SEARCH` / `TOOL_OPEN` / `TOOL_FIND` / `READ_LINK`：搜索与读链过程。
- *   它们进的是我们的 `timeline`，映射规则比正文复杂得多（状态、分组、签名），
- *   这一步先不做 —— 正文、思考、附件、状态、时间先落地。
+ * - `TIP` / `CONTENT_RISK` / `PARTIAL_FILE_READ`：纯展示提示，无信息量；
  * - 非图片附件：归档里只有元数据，没有字节，导进来会变成点不开的附件。
+ *
+ * ### 搜索 / 读链过程（进 `timeline`）
+ *
+ * `TOOL_SEARCH` / `TOOL_OPEN` / `TOOL_FIND` / `TOOL_IMAGE_SEARCH` / `READ_LINK`
+ * 都会映射成内容块时间线，翻回旧会话时能看出"它当时查了什么、看了哪几页"。
+ * 两条边界：
+ *
+ * - **`READ_LINK` 的 `signature` 不导**：导入的历史不参与续写，几个月前的签名
+ *   回传只会 400；留空则请求侧整对跳过，展示不受影响。
+ * - **`TOOL_FIND` 的 `url` 不导**：官方归档里这个片段本来就没有 url 字段。
  */
 internal object DeepSeekHistory {
 
@@ -96,6 +108,7 @@ internal object DeepSeekHistory {
     /** 标题候选保留的字符数 —— 比最终标题长一点，够 trim/截断用。 */
     private const val TitleCandidateChars = 64
 
+    /** `ignoreUnknownKeys`：官方导出多一个字段不该让整个会话导入失败。 */
     private val json = Json { ignoreUnknownKeys = true }
 
     /**
@@ -185,6 +198,7 @@ internal object DeepSeekHistory {
             val createdImages = linkedSetOf<String>()
             return SessionOutcome.Ready(
                 ImportSession(header = planned.header, expectedMessages = planned.kept.size, repairedMessages = planned.repairs,
+                    opening = planned.opening,
                     discard = { createdImages.forEach { naming.discardImage?.invoke(it) } }) { sink ->
                     // 第二遍：读一条、写一条（sink 里是带事务的数据库写入）
                     emitMessages(entry, planned, sink, onFraction, createdImages)
@@ -571,6 +585,15 @@ internal object DeepSeekHistory {
         /** 会话自身的创建时间（消息缺时间时兜底）。 */
         val createdAt: Long,
         val repairs: Int = 0,
+        /**
+         * 首条用户提问的开头 —— 「覆盖同名」核对"同名是不是同一条"用。
+         *
+         * 复用扫描阶段已经取到的 [LightMessage.requestHead]：那一趟本来就在取
+         * "没有标题时拿什么当标题"，同一段文字正好也是"这条会话怎么开头的"。
+         * 拿不到（空会话 / 前 [TitleCandidateBudget] 条里没有用户消息）就是 null，
+         * 判重退回只看标题。
+         */
+        val opening: String? = null,
     )
 
     internal fun planSession(
@@ -650,8 +673,22 @@ internal object DeepSeekHistory {
                 .firstOrNull { it.isNotEmpty() }
             ?: naming.conversationFallbackTitle()
 
-        val insertedAt = parseIso(head.str("inserted_at")) ?: System.currentTimeMillis()
-        val updatedAt = parseIso(head.str("updated_at")) ?: insertedAt
+        /*
+         * 首条用户提问 —— 「覆盖同名」核对身份用。
+         *
+         * 与标题分开取：标题可能被用户改成《周末计划》这类通用名，而"第一句话"
+         * 才是内容层面的指纹。优先取当前分支上编号最小的那条（用户当时看到的开头），
+         * 分支上一条用户消息都没有时才退到全树最早的。
+         */
+        val userMessages = scan.messages.filter { it.role == "USER" && !it.requestHead.isNullOrBlank() }
+        val opening = (userMessages.filter { it.number in branchIds }.minByOrNull { it.number }
+            ?: userMessages.minByOrNull { it.number })
+            ?.requestHead
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+        val insertedAt = isoMillis(head.str("inserted_at")) ?: System.currentTimeMillis()
+        val updatedAt = isoMillis(head.str("updated_at")) ?: insertedAt
 
         val kept = LinkedHashMap<Long, Long?>(ordered.size)
         for (number in ordered) kept[number] = parents[number]
@@ -683,6 +720,7 @@ internal object DeepSeekHistory {
             active = selectedNumbers,
             createdAt = insertedAt,
             repairs = repairs,
+            opening = opening,
         )
     }
 
@@ -750,9 +788,18 @@ internal object DeepSeekHistory {
             status = statusOf(message.status),
             model = null,
             thinkingMs = elapsedSecs.takeIf { it > 0L }?.times(1000L),
+            /*
+             * 搜索 / 读链过程。**只为了展示**：归档里这些步骤当初是真发生过的，
+             * 丢掉就等于把"它当时查了什么、看了哪几页"抹平了，用户回头看不出结论的来路。
+             *
+             * 但它同时是"要不要回传给服务端"的判据：`AnthropicRequestBuilder`
+             * 只回传 `kind == read_link` 且有签名的工具块，而这里的签名一律留空
+             * （见 parsedMessage 里的说明）—— 所以导入的历史不会被塞进下一轮请求。
+             */
+            timeline = message.timeline,
             // 导出的历史不参与续写：没有服务端需要的签名与工具块
             stopReason = null,
-            createdAt = parseIso(message.insertedAt) ?: planned.createdAt,
+            createdAt = isoMillis(message.insertedAt) ?: planned.createdAt,
         )
     }
 
@@ -778,6 +825,14 @@ internal object DeepSeekHistory {
         val thinks: List<Pair<String, Long>>,
         /** 图片原件的 ZIP 条目名（`export_path`），按出现顺序。 */
         val imagePaths: List<String>,
+        /**
+         * 搜索 / 读链过程 → 内容块时间线（见 [ReplyBlock]）。
+         *
+         * **只有带工具片段的消息才有**。纯"思考 + 正文"的消息留空 —— 那条路
+         * 界面上走的是原来的「思考栏 + 正文」，多造一份时间线只会换掉渲染路径，
+         * 一点信息也没多。
+         */
+        val timeline: List<ReplyBlock> = emptyList(),
     )
 
     internal fun parsedMessage(message: JsonObject): ParsedMessage? {
@@ -787,15 +842,56 @@ internal object DeepSeekHistory {
         val template = StringBuilder()
         val thinks = ArrayList<Pair<String, Long>>()
         val images = ArrayList<String>()
+        val tools = ToolTimeline()
         for (fragment in message.arrOrEmpty("fragments")) {
             when (fragment.str("type")) {
                 "REQUEST" -> request.append(fragment.str("content").orEmpty())
-                "RESPONSE" -> response.append(fragment.str("content").orEmpty())
-                "TEMPLATE_RESPONSE" -> template.append(fragment.str("content").orEmpty())
-                "THINK" -> thinks += fragment.str("content").orEmpty() to fragment.longOrZero("elapsed_secs")
+                "RESPONSE" -> {
+                    val text = fragment.str("content").orEmpty()
+                    response.append(text)
+                    tools.text(text)
+                }
+                "TEMPLATE_RESPONSE" -> {
+                    val text = fragment.str("content").orEmpty()
+                    template.append(text)
+                    tools.text(text)
+                }
+                "THINK" -> {
+                    val text = fragment.str("content").orEmpty()
+                    val secs = fragment.longOrZero("elapsed_secs")
+                    thinks += text to secs
+                    tools.thinking(text, secs)
+                }
                 "FILE" -> fragment.arrOrEmpty("files").forEach { entry ->
                     if (entry.str("is_image") != "true") return@forEach
                     entry.str("export_path")?.let { images += it }
+                }
+                // ── 搜索 / 读链过程：进 timeline，正文不受影响 ──
+                "TOOL_SEARCH" -> tools.search(
+                    queries = searchQueries(fragment["queries"]?.toString()),
+                    results = searchSources(fragment["results"]?.toString()),
+                    failed = fragment.str("status") == "FAILED",
+                    staged = fragment.hasValue("stage_id"),
+                )
+                "TOOL_IMAGE_SEARCH" -> tools.imageSearch(
+                    results = imageSources(fragment["results"]?.toString()),
+                    failed = fragment.str("status") == "FAILED",
+                    staged = fragment.hasValue("stage_id"),
+                )
+                "TOOL_OPEN" -> tools.open(
+                    url = fragment.str("url").orEmpty(),
+                    title = fragment.str("title"),
+                    publishedAt = fragment.str("published_at"),
+                    failed = fragment.str("status") == "FAILED",
+                    staged = fragment.hasValue("stage_id"),
+                )
+                "TOOL_FIND" -> tools.find(
+                    url = fragment.str("url").orEmpty(),
+                    pattern = fragment.str("pattern").orEmpty(),
+                    staged = fragment.hasValue("stage_id"),
+                )
+                "READ_LINK" -> readLinks(fragment["results"]?.toString()).forEach { (url, title) ->
+                    tools.readLink(url, title)
                 }
             }
         }
@@ -810,8 +906,252 @@ internal object DeepSeekHistory {
             template = template.toString(),
             thinks = thinks,
             imagePaths = images,
+            timeline = tools.build(isoMillis(message.str("inserted_at")) ?: 0L),
         )
     }
+
+    /**
+     * 把一条消息里的片段按顺序拼成内容块时间线。
+     *
+     * 两条读取路径（整对象解析 / 流式逐字段）共用这一个构建器 —— 规则只有一份，
+     * 否则"测试走这条、导入走那条"，两边的行为迟早分叉。
+     *
+     * ### 为什么 kind 要最后统一回填
+     * `deep_search`（边想边搜）的判据是"这条消息有思考片段，或任一搜索片段带 `stage_id`"，
+     * 而它可能出现在任意位置 —— 读到第一个搜索片段时还不知道后面有没有思考。
+     * 所以先占位、[build] 时统一改。
+     */
+    internal class ToolTimeline {
+
+        private val blocks = ArrayList<ReplyBlock>()
+        private var seq = 0
+        private var hasTool = false
+        /** 边想边搜：有思考片段，或任一工具片段带 `stage_id`（官方用它标推理轮次）。 */
+        private var deep = false
+        /** 图搜块的 kind 与文字搜索不同（界面靠它选文案），记下标回填。 */
+        private val imageAt = ArrayList<Int>()
+        /** 思考块的耗时：等拿到消息时刻才能算起止，先记着。 */
+        private val thinkingSecs = ArrayList<Pair<Int, Long>>()
+
+        fun text(text: String) {
+            if (text.isNotEmpty()) blocks += ReplyBlock.Text(text)
+        }
+
+        fun thinking(text: String, secs: Long) {
+            deep = true
+            if (text.isBlank()) return
+            blocks += ReplyBlock.Thinking(thinking = text)
+            thinkingSecs += blocks.lastIndex to secs
+        }
+
+        fun search(queries: List<String>, results: List<WebSource>, failed: Boolean, staged: Boolean) {
+            hasTool = true
+            if (staged) deep = true
+            val id = toolId(seq++)
+            blocks += ReplyBlock.ToolUse(
+                id = id,
+                name = WebSearchToolName,
+                kind = "",
+                action = "search",
+                queries = queries,
+            )
+            // WIP 只表示"当时没写完"，不是失败：结果照旧展示
+            blocks += ReplyBlock.SearchResult(toolUseId = id, kind = "", results = results, failed = failed)
+        }
+
+        fun imageSearch(results: List<WebSource>, failed: Boolean, staged: Boolean) {
+            hasTool = true
+            if (staged) deep = true
+            val id = toolId(seq++)
+            // 调用块与结果块两个下标都要记：只记一个会让结果块的 kind 掉回文字搜索
+            imageAt += blocks.size
+            imageAt += blocks.size + 1
+            blocks += ReplyBlock.ToolUse(
+                id = id,
+                name = WebSearchToolName,
+                kind = "",
+                action = "search",
+                // 归档里的图搜片段没有查询词字段，只留结果（见 format.ts）
+                queries = emptyList(),
+            )
+            /*
+             * 图搜结果里没有图片本身（归档只导了元数据），
+             * 所以这里落到"来源列表"的是**图片所在的那个网页**。
+             * 丢了不如留着：至少能点开看看这张图出自哪儿。
+             */
+            blocks += ReplyBlock.SearchResult(toolUseId = id, kind = "", results = results, failed = failed)
+        }
+
+        fun open(url: String, title: String?, publishedAt: String?, failed: Boolean, staged: Boolean) {
+            hasTool = true
+            if (staged) deep = true
+            val id = toolId(seq++)
+            blocks += ReplyBlock.ToolUse(
+                id = id,
+                name = WebSearchToolName,
+                kind = "",
+                action = "open_page",
+                url = url,
+            )
+            blocks += ReplyBlock.FetchResult(
+                toolUseId = id,
+                kind = "",
+                url = url,
+                title = title,
+                publishedAt = publishedAt,
+                failed = failed,
+            )
+        }
+
+        fun find(url: String, pattern: String, staged: Boolean) {
+            hasTool = true
+            if (staged) deep = true
+            // 归档里没有页面地址（见 format.ts 的 ToolFindFragment），url 实际恒空
+            blocks += ReplyBlock.ToolUse(
+                id = toolId(seq++),
+                name = WebSearchToolName,
+                kind = "",
+                action = "find_in_page",
+                url = url,
+                pattern = pattern,
+            )
+        }
+
+        fun readLink(url: String, title: String?) {
+            hasTool = true
+            val id = toolId(seq++)
+            blocks += ReplyBlock.ToolUse(
+                id = id,
+                name = ReadUrlToolName,
+                kind = ReadLinkKind,
+                action = "read_link",
+                url = url,
+            )
+            blocks += ReplyBlock.FetchResult(
+                toolUseId = id,
+                kind = ReadLinkKind,
+                url = url,
+                title = title,
+                /*
+                 * **signature 刻意不导**。
+                 *
+                 * 归档里那份签名是服务端当初下发的，本意是下一轮原样回传。
+                 * 但导入的历史不参与续写：把几个月前的签名回传，服务端
+                 * 未必还认，认不出就是 400，而用户只是想在旧会话里接着聊。
+                 * 留空 → `AnthropicRequestBuilder` 的 `unsigned` 判定会把
+                 * 调用与结果都跳过（见那里对 read_link 的处理），
+                 * 展示用的来源列表不受影响。
+                 */
+                signature = null,
+            )
+        }
+
+        /**
+         * 收口。
+         *
+         * [anchor] 是消息自身的时刻：归档只给"思考了 N 秒"，界面要算
+         * 「已思考（用时 N 秒）」必须有起止（见 `totalThinkingMillis`）。
+         * 用 anchor 当**收口时刻**、往前推 N 秒当开始 —— 时长因此与归档里的
+         * `elapsed_secs` 完全一致，不编假数字。缺耗时（或为 0）就只留正文。
+         */
+        fun build(anchor: Long): List<ReplyBlock> {
+            // 没有工具片段就不造时间线：界面走原来的「思考栏 + 正文」，
+            // 多一份时间线只会换掉渲染路径，一点信息也没多
+            if (!hasTool) return emptyList()
+            val kind = if (deep) DeepSearchKind else SearchKind
+            // 图搜与文字搜索共用一个 action，只靠 kind 区分（见 isImageSearchKind）
+            val imageKind = if (deep) DeepImageSearchKind else ImageSearchKind
+            if (anchor > 0L) {
+                for ((index, secs) in thinkingSecs) {
+                    if (secs <= 0L) continue
+                    blocks[index] = ReplyBlock.Thinking(
+                        thinking = (blocks[index] as ReplyBlock.Thinking).thinking,
+                        startedAt = anchor - secs * 1000L,
+                        endedAt = anchor,
+                    )
+                }
+            }
+            for (index in blocks.indices) {
+                val fallback = if (index in imageAt) imageKind else kind
+                blocks[index] = when (val block = blocks[index]) {
+                    is ReplyBlock.ToolUse -> if (block.kind.isEmpty()) block.copy(kind = fallback) else block
+                    is ReplyBlock.SearchResult -> if (block.kind.isEmpty()) block.copy(kind = fallback) else block
+                    is ReplyBlock.FetchResult -> if (block.kind.isEmpty()) block.copy(kind = fallback) else block
+                    else -> block
+                }
+            }
+            return blocks
+        }
+
+        /**
+         * 工具块 id。
+         *
+         * 只要**一条消息内**唯一：它唯一的作用是把调用块和结果块配上对
+         * （见 `buildTimelineView` 里按 id 建的结果索引）。导入的历史不回传，
+         * 所以不需要服务端那种全局唯一的形态。
+         */
+        private fun toolId(index: Int): String = "deepseek-t$index"
+    }
+
+    /**
+     * 把片段里的数组字段（原文 JSON）切成我们自己的模型。
+     *
+     * 流式读取时这些字段是整段切出来的原文，所以统一按"原文 → 解析"处理；
+     * 整对象解析那条路径也走同一套函数，两边行为因此一致。
+     * 解析失败一律当作空列表 —— 一个坏掉的搜索结果不该让整个会话导入失败。
+     */
+    internal fun searchSources(raw: String?): List<WebSource> = parseArray(raw).mapNotNull { element ->
+        val item = element as? JsonObject ?: return@mapNotNull null
+        val url = item.str("url")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        WebSource(
+            url = url,
+            title = item.str("title"),
+            siteName = item.str("site_name"),
+            siteIcon = item.str("site_icon"),
+            snippet = item.str("snippet"),
+            pageAge = item.str("published_at"),
+        )
+    }
+
+    internal fun imageSources(raw: String?): List<WebSource> = parseArray(raw).mapNotNull { element ->
+        val item = element as? JsonObject ?: return@mapNotNull null
+        val url = item.str("source_page_url")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        WebSource(
+            url = url,
+            title = item.str("title"),
+            siteName = item.str("site_name"),
+            snippet = item.str("snippet"),
+            pageAge = item.str("published_at"),
+        )
+    }
+
+    internal fun searchQueries(raw: String?): List<String> =
+        parseArray(raw).mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+
+    /** 读链结果：`(url, title)`。签名不取（见 [ToolTimeline.readLink] 的说明）。 */
+    internal fun readLinks(raw: String?): List<Pair<String, String?>> =
+        parseArray(raw).mapNotNull { element ->
+            val item = element as? JsonObject ?: return@mapNotNull null
+            item.str("url").orEmpty() to item.str("title")
+        }
+
+    private fun parseArray(raw: String?): List<JsonElement> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val element = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonArray
+            ?: return emptyList()
+        return element.toList()
+    }
+
+    /** 官方扩展协议里的两个工具名，与服务端下发的 `name` 保持一致。 */
+    private const val WebSearchToolName = "deepseek_web_search"
+    private const val ReadUrlToolName = "deepseek_read_url"
+
+    /** 普通搜索 / 边想边搜的 `kind`，取值与 `AnthropicStreamParser` 收到的服务端值一致。 */
+    private const val SearchKind = "search"
+    private const val DeepSearchKind = "deep_search"
+    private const val ImageSearchKind = "image_search"
+    private const val DeepImageSearchKind = "deep_image_search"
+    private const val ReadLinkKind = "read_link"
 
     /** 状态映射，规则来自官方 README（`FINISHED` / `INCOMPLETE` / `FAILED` …）。 */
     private fun statusOf(status: String?): String = when (status) {
@@ -825,7 +1165,7 @@ internal object DeepSeekHistory {
     }
 
     /** `2026-11-11T02:33:23.270Z` → 毫秒。解析不了返回 null（由调用方兜底）。 */
-    private fun parseIso(text: String?): Long? =
+    internal fun isoMillis(text: String?): Long? =
         text?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
 
     // ══════════════════════════════════════════════════════
@@ -932,6 +1272,16 @@ internal object DeepSeekHistory {
         runCatching { this[key]?.jsonPrimitive?.longOrNull }.getOrNull()
 
     private fun JsonObject.longOrZero(key: String): Long = long(key) ?: 0L
+
+    /**
+     * 这个键**有值**（存在且不是 `null`）。
+     *
+     * 不能写 `this[key] != null`：显式的 `"stage_id": null` 在 kotlinx 里是
+     * [JsonNull]（一个非 null 的 [JsonPrimitive]），那样判断会把"没有轮次编号"
+     * 误当成"有轮次编号"，整条回复就被错标成边想边搜。
+     */
+    private fun JsonObject.hasValue(key: String): Boolean =
+        this[key]?.let { it !is JsonNull } == true
 
     /** 单张图片上限：再大的塞进数据库只会拖垮列表滚动。 */
     private const val MaxSingleImageBytes = 64 * 1024 * 1024

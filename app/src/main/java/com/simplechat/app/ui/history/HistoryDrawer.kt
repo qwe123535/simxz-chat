@@ -9,6 +9,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -93,10 +94,16 @@ private val DrawerTextInset = Space.Screen + Space.Inline
  * （标签栏、这行、输入栏的齿轮），所以撤掉了：抽屉只负责会话。
  */
 /**
- * 会话行右侧的状态点。三种状态互斥，**只显示优先级最高的一个**：
- * 生成中 > 有新回复 > 上次失败 —— 同时画三个点只会让人看不出重点。
+ * 会话行右侧的状态点。四种状态互斥，**只显示优先级最高的一个**：
+ * 生成中 > 有新回复 > 上次失败 > 有草稿。
+ *
+ * 为什么是这个顺序（与 `TODO.md` 里当初的设计一致）：
+ * - 圆环是"正在动"，绿点是"有你没看的结果"，两者都属于"这件事还没完"，
+ *   比草稿更该被看见；
+ * - 草稿是自己留的，输入框里随时看得见字，藏掉的代价最小 ——
+ *   所以它排最后，只在没有别的事发生时露面。
  */
-internal enum class ConversationStatus { NONE, GENERATING, DONE, FAILED }
+internal enum class ConversationStatus { NONE, GENERATING, DONE, FAILED, DRAFT }
 
 @Composable
 fun HistoryDrawerContent(
@@ -121,6 +128,8 @@ fun HistoryDrawerContent(
     unseenDone: Set<String> = emptySet(),
     /** 本次运行里失败过的会话。 */
     failedConversations: Set<String> = emptySet(),
+    /** 有未发送草稿正文的会话。 */
+    draftConversations: Set<String> = emptySet(),
     /** 空列表里的「新建对话」按钮。空列表只留一句灰字等于把人卡死在这里。 */
     onNewConversation: () -> Unit = {},
     /** 新建无痕对话：不进列表、离开时问要不要留。 */
@@ -241,6 +250,7 @@ fun HistoryDrawerContent(
                                 conversation.id == generatingConversationId -> ConversationStatus.GENERATING
                                 conversation.id in unseenDone -> ConversationStatus.DONE
                                 conversation.id in failedConversations -> ConversationStatus.FAILED
+                                conversation.id in draftConversations -> ConversationStatus.DRAFT
                                 else -> ConversationStatus.NONE
                             },
                         )
@@ -643,6 +653,19 @@ private fun ConversationStatusDot(status: ConversationStatus) {
                 .background(StatusFailed),
         )
 
+        /*
+         * 草稿：空心小圈，不填色。
+         *
+         * 三个实心点（绿/琥珀/主题色）已经用掉了"有结果"的语义，草稿不是结果，
+         * 是自己留下的半句话 —— 空心圈读起来就是"这里还开着"，而且和另外三个
+         * 一眼就能分开，不靠颜色分辨。
+         */
+        ConversationStatus.DRAFT -> Box(
+            modifier = Modifier
+                .size(7.dp)
+                .border(width = 1.4.dp, color = StatusDraft, shape = CircleShape),
+        )
+
         ConversationStatus.NONE -> Unit
     }
 }
@@ -652,3 +675,11 @@ private val StatusDone = Color(0xFF3FB950)
 
 /** 失败：琥珀色（不是红色 —— 失败不致命，消息还在，重试就行）。 */
 private val StatusFailed = Color(0xFFD29922)
+
+/**
+ * 草稿：中性灰，且只用来描边。
+ *
+ * 不用主题色是因为它可能和"生成中"的圆弧撞色；灰是所有主题下都读得出来的
+ * "未完成但不紧急"。
+ */
+private val StatusDraft = Color(0xFF8B949E)

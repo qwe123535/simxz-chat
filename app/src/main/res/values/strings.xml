@@ -402,7 +402,7 @@
     <string name="err_deepseek_version">这个 DeepSeek 归档是第 %1$d 版，本应用只认第 %2$d 版</string>
     <string name="images_skipped_no_vision">当前模型不支持图片，已忽略 %1$d 张</string>
     <string name="images_skipped_unreadable">有 %1$d 张图片格式无法识别或文件已损坏，本轮未发送</string>
-    <string name="warn_deepseek_limited">搜索与读链步骤、非图片附件未导入</string>
+    <string name="warn_deepseek_limited">非图片附件未导入（官方导出只有元数据，没有文件本体）</string>
     <string name="err_unrecognised_file">认不出这份文件：既不是压缩包，也不是 JSON</string>
     <string name="err_unrecognised_format">认不出这份文件（format=%1$s）</string>
     <string name="err_scratch_dir">临时目录不可用：%1$s</string>

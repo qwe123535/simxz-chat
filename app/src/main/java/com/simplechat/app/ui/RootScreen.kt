@@ -396,6 +396,7 @@ fun RootScreen(chat: ChatViewModel? = null, history: HistoryViewModel? = null) {
                             generatingConversationId = chatViewModel.generatingConversationId,
                             unseenDone = chatViewModel.unseenDone,
                             failedConversations = chatViewModel.failedConversations,
+                            draftConversations = chatViewModel.draftConversations,
                             onNewConversation = {
                                 closeDrawer()
                                 chatViewModel.newConversation()

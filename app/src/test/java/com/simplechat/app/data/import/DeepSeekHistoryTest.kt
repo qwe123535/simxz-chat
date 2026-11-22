@@ -4,6 +4,7 @@ import com.simplechat.app.data.AppTextException
 import com.simplechat.app.data.Attachment
 import com.simplechat.app.data.BackupMessage
 import com.simplechat.app.data.ImportFailure
+import com.simplechat.app.net.ReplyBlock
 import java.io.File
 import java.io.StringReader
 import java.util.zip.ZipEntry
@@ -296,6 +297,240 @@ class DeepSeekHistoryTest {
         assertEquals("ERROR", status("FAILED"))
         assertEquals("ERROR", status("TIMEOUT"))
         assertEquals("ERROR", status("CONTEXT_LENGTH_EXCEEDED"))
+    }
+
+    // ── 搜索 / 读链过程 → 时间线 ────────────────────────────
+
+    /** 造一条只有工具片段的助手消息，直接看映射出来的时间线。 */
+    private fun timelineOf(fragments: String, extra: String = ""): List<ReplyBlock> =
+        parsedMessageOf(
+            """{"id": 2, "parent_id": 1, "role": "ASSISTANT", "status": "FINISHED",
+                "inserted_at": "2026-11-11T02:33:30.000Z", $extra
+                "fragments": [$fragments]}""",
+        ).timeline
+
+    @Test
+    fun `搜索、打开、查找、读链各自映射成一对调用与结果`() {
+        val blocks = timelineOf(
+            """
+            {"type": "TOOL_SEARCH", "queries": ["天气", "气温"], "status": "FINISHED",
+             "results": [
+               {"url": "https://a.com/1", "title": "甲", "snippet": "摘要甲",
+                "published_at": "2026-11-01T00:00:00.000Z", "site_name": "甲站",
+                "site_icon": "https://a.com/i.png"}
+             ]},
+            {"type": "TOOL_OPEN", "status": "FINISHED", "url": "https://b.com/p",
+             "title": "乙页", "published_at": "2026-10-01T00:00:00.000Z"},
+            {"type": "TOOL_FIND", "status": "NO_RESULT", "pattern": "结局"},
+            {"type": "READ_LINK", "results": [
+               {"url": "https://c.com/x", "title": "丙", "signature": "sig-9"}
+            ]}
+            """.trimIndent(),
+        )
+
+        // 四类片段 → 四个调用块 + 三个结果块（查找没有结果块）
+        assertEquals(7, blocks.size)
+
+        val search = blocks[0] as ReplyBlock.ToolUse
+        assertEquals("search", search.action)
+        assertEquals("deepseek_web_search", search.name)
+        assertEquals(listOf("天气", "气温"), search.queries)
+        val searchResult = blocks[1] as ReplyBlock.SearchResult
+        assertEquals(search.id, searchResult.toolUseId)
+        assertFalse(searchResult.failed)
+        val source = searchResult.results.single()
+        assertEquals("https://a.com/1", source.url)
+        assertEquals("甲", source.title)
+        assertEquals("甲站", source.siteName)
+        assertEquals("摘要甲", source.snippet)
+        assertEquals("https://a.com/i.png", source.siteIcon)
+        // published_at 原样落到 pageAge：界面上显示的就是导出时那串日期
+        assertEquals("2026-11-01T00:00:00.000Z", source.pageAge)
+
+        val open = blocks[2] as ReplyBlock.ToolUse
+        assertEquals("open_page", open.action)
+        assertEquals("https://b.com/p", open.url)
+        val fetched = blocks[3] as ReplyBlock.FetchResult
+        assertEquals(open.id, fetched.toolUseId)
+        assertEquals("乙页", fetched.title)
+        assertEquals("2026-10-01T00:00:00.000Z", fetched.publishedAt)
+
+        val find = blocks[4] as ReplyBlock.ToolUse
+        assertEquals("find_in_page", find.action)
+        assertEquals("结局", find.pattern)
+
+        val read = blocks[5] as ReplyBlock.ToolUse
+        assertEquals("read_link", read.action)
+        assertEquals("deepseek_read_url", read.name)
+        assertEquals("https://c.com/x", read.url)
+        val readResult = blocks[6] as ReplyBlock.FetchResult
+        assertEquals(read.id, readResult.toolUseId)
+        assertEquals("丙", readResult.title)
+    }
+
+    @Test
+    fun `读链的签名刻意不导入`() {
+        // 导入的历史不参与续写：几个月前的签名服务端未必还认，回传只会 400。
+        // 留空 → 请求侧整对跳过（见 AnthropicRequestBuilder 的 unsigned），展示不受影响。
+        val blocks = timelineOf(
+            """{"type": "READ_LINK", "results": [
+                 {"url": "https://c.com/x", "title": "丙", "signature": "sig-9"}]}""",
+        )
+        val result = blocks.filterIsInstance<ReplyBlock.FetchResult>().single()
+        assertNull(result.signature)
+        // 但展示用的 url / title 得留着
+        assertEquals("https://c.com/x", result.url)
+        assertEquals("丙", result.title)
+    }
+
+    @Test
+    fun `有思考片段就是边想边搜，纯搜索就是普通搜索`() {
+        val plain = timelineOf(
+            """{"type": "TOOL_SEARCH", "queries": ["q"], "results": []}""",
+        )
+        assertEquals("search", (plain[0] as ReplyBlock.ToolUse).kind)
+
+        val deep = timelineOf(
+            """
+            {"type": "THINK", "content": "先想想", "elapsed_secs": 3},
+            {"type": "TOOL_SEARCH", "queries": ["q"], "results": []}
+            """.trimIndent(),
+        )
+        assertEquals("deep_search", (deep[1] as ReplyBlock.ToolUse).kind)
+
+        // 没有思考片段、但片段带了 stage_id：同样是边想边搜（官方用它标推理轮次）
+        val staged = timelineOf(
+            """{"type": "TOOL_SEARCH", "queries": ["q"], "results": [], "stage_id": 1}""",
+        )
+        assertEquals("deep_search", (staged[0] as ReplyBlock.ToolUse).kind)
+    }
+
+    @Test
+    fun `搜索结果为空也算搜过了，失败才标失败`() {
+        // FINISHED 允许空结果：这时候是"搜了没搜到"，不是"没搜"
+        val empty = timelineOf(
+            """{"type": "TOOL_SEARCH", "queries": ["q"], "status": "FINISHED", "results": []}""",
+        )
+        val result = empty[1] as ReplyBlock.SearchResult
+        assertTrue(result.results.isEmpty())
+        assertFalse(result.failed)
+
+        val failed = timelineOf(
+            """{"type": "TOOL_SEARCH", "queries": ["q"], "status": "FAILED", "results": []}""",
+        )
+        assertTrue((failed[1] as ReplyBlock.SearchResult).failed)
+    }
+
+    @Test
+    fun `图搜结果落到图片所在网页，kind 与文字搜索区分`() {
+        // 归档只导了图搜的元数据、没有图片本身：能留下的是"这张图出自哪个网页"
+        val blocks = timelineOf(
+            """{"type": "TOOL_IMAGE_SEARCH", "status": "FINISHED", "results": [
+                 {"title": "一只猫", "source_page_url": "https://d.com/cat",
+                  "snippet": "猫", "site_name": "丁站",
+                  "published_at": "2026-09-01T00:00:00.000Z"}]}""",
+        )
+        val call = blocks[0] as ReplyBlock.ToolUse
+        assertEquals("search", call.action)
+        // 界面靠 kind 选文案（图搜 / 文字搜索）
+        assertEquals("image_search", call.kind)
+        val result = blocks[1] as ReplyBlock.SearchResult
+        assertEquals("image_search", result.kind)
+        assertEquals("https://d.com/cat", result.results.single().url)
+        assertEquals("一只猫", result.results.single().title)
+    }
+
+    @Test
+    fun `stage_id 显式为 null 不算边想边搜`() {
+        // 显式 null 在 kotlinx 里是个非 null 的 JsonNull：按 `!= null` 判断会把
+        // "没有轮次编号"误当成"有轮次编号"，整条回复就被错标成边想边搜
+        val blocks = timelineOf(
+            """{"type": "TOOL_SEARCH", "queries": ["q"], "results": [], "stage_id": null}""",
+        )
+        assertEquals("search", (blocks[0] as ReplyBlock.ToolUse).kind)
+    }
+
+    @Test
+    fun `没有工具片段的回复不造时间线`() {
+        // 纯"思考 + 正文"走的是老渲染路径（思考栏 + 正文），
+        // 多造一份时间线只会换掉渲染路径，一点信息也没多
+        val blocks = timelineOf(
+            """
+            {"type": "THINK", "content": "先想天气", "elapsed_secs": 5},
+            {"type": "RESPONSE", "content": "去公园吧"}
+            """.trimIndent(),
+        )
+        assertTrue(blocks.isEmpty())
+    }
+
+    @Test
+    fun `思考块用消息时刻往前推，时长与归档一致`() {
+        // 归档只给"思考了 N 秒"，而界面算「已思考（用时 N 秒）」需要起止时刻。
+        // 收口用 inserted_at、往前推 N 秒 —— 时长因此与 elapsed_secs 完全一致，不编数。
+        val blocks = timelineOf(
+            """
+            {"type": "THINK", "content": "先想想", "elapsed_secs": 7},
+            {"type": "TOOL_SEARCH", "queries": ["q"], "results": []}
+            """.trimIndent(),
+        )
+        val thinking = blocks[0] as ReplyBlock.Thinking
+        assertEquals("先想想", thinking.thinking)
+        assertEquals(1_794_364_410_000L, thinking.endedAt)
+        assertEquals(7_000L, thinking.endedAt!! - thinking.startedAt!!)
+    }
+
+    @Test
+    fun `没有耗时的思考块只留正文，不给假秒数`() {
+        val blocks = timelineOf(
+            """
+            {"type": "THINK", "content": "先想想"},
+            {"type": "TOOL_SEARCH", "queries": ["q"], "results": []}
+            """.trimIndent(),
+        )
+        val thinking = blocks[0] as ReplyBlock.Thinking
+        assertNull(thinking.startedAt)
+        assertNull(thinking.endedAt)
+    }
+
+    @Test
+    fun `时间线经 toBackupMessage 原样落进消息`() {
+        val raw = """
+            {"id": "s9", "title": "查一下", "current_message_id": 2,
+             "inserted_at": "2026-11-11T02:00:00.000Z",
+             "messages": [
+               {"id": 1, "parent_id": null, "role": "USER", "status": "FINISHED",
+                "fragments": [{"type": "REQUEST", "content": "今天天气"}]},
+               {"id": 2, "parent_id": 1, "role": "ASSISTANT", "status": "FINISHED",
+                "inserted_at": "2026-11-11T02:00:10.000Z",
+                "fragments": [
+                  {"type": "TOOL_SEARCH", "queries": ["天气"], "status": "FINISHED",
+                   "results": [{"url": "https://a.com/1", "title": "甲", "snippet": "s"}]},
+                  {"type": "RESPONSE", "content": "晴"}
+                ]}
+             ]}
+        """.trimIndent()
+        val plan = planned(raw)!!
+        val message = DeepSeekHistory.toBackupMessage(
+            parsedMessageOf(
+                """{"id": 2, "parent_id": 1, "role": "ASSISTANT", "status": "FINISHED",
+                    "inserted_at": "2026-11-11T02:00:10.000Z",
+                    "fragments": [
+                      {"type": "TOOL_SEARCH", "queries": ["天气"], "status": "FINISHED",
+                       "results": [{"url": "https://a.com/1", "title": "甲", "snippet": "s"}]},
+                      {"type": "RESPONSE", "content": "晴"}
+                    ]}""",
+            ),
+            plan,
+            "s9",
+            emptyList(),
+        )!!
+
+        // 正文照旧（时间线不抢正文的位置），过程单独存
+        assertEquals("晴", message.content)
+        assertEquals(3, message.timeline.size)
+        assertEquals("search", (message.timeline[0] as ReplyBlock.ToolUse).action)
+        assertEquals("https://a.com/1", (message.timeline[1] as ReplyBlock.SearchResult).results.single().url)
+        assertEquals("晴", (message.timeline[2] as ReplyBlock.Text).text)
     }
 
     @Test

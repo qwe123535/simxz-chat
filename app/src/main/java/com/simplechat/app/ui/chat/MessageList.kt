@@ -1025,7 +1025,19 @@ fun AssistantBlock(
     val answer = if (timeline == null) {
         message.content
     } else {
-        remember(timeline) { resolveCitationLinks(timeline.answer, timeline.sources) }
+        /*
+         * 时间线推出来的正文是"最后一个非文本块之后"的那批文本 —— 这是**过程性说明
+         * 与正式回答**的分界，流式时靠它把"我先查一下"收进折叠区。
+         *
+         * 但有一种消息会让它为空：正文全在工具调用**之前**（比如回答到一半去搜索，
+         * 然后断了）。此时 `content` 里有字，时间线里却一个字都推不出来 ——
+         * 不兜这一下，界面就是"有过程、没答案"。兜底取 `content`，宁可把过程性
+         * 说明也当正文显示，也不能把用户写下的字藏起来。
+         */
+        remember(timeline, message.content) {
+            resolveCitationLinks(timeline.answer, timeline.sources)
+                .ifBlank { message.content }
+        }
     }
 
     /*
