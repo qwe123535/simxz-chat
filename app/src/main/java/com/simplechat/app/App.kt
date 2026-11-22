@@ -55,7 +55,13 @@ class App : Application() {
          * 绝大多数启动只读一个时间戳就返回。
          */
         CoroutineScope(Dispatchers.IO).launch {
-            runCatching { com.simplechat.app.data.StorageUsage.sweepOrphans(this@App) { container.database } }
+            // 具名传参：database 是第二个参数，尾随 lambda 会落到最后一个参数 now 上
+            runCatching {
+                com.simplechat.app.data.StorageUsage.sweepOrphans(
+                    context = this@App,
+                    database = { container.database },
+                )
+            }
                 .onFailure { android.util.Log.w("SimpleChat/Storage", "Orphan sweep failed: ${it.javaClass.simpleName}") }
         }
     }
