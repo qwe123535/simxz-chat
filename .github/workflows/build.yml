@@ -87,16 +87,17 @@ jobs:
           path: build.log
           retention-days: 7
 
-      # 单测跟正式包一起跑：编译不过 / 备份往返回归时不至于产出一个坏包
+      # 单测跟正式包一起跑：备份往返回归时不至于产出一个坏包。
+      # debug 变体跑单测（release 变体在 AGP 9 下不生成 testReleaseUnitTest）。
       - name: Unit tests
-        run: ./gradlew :app:testReleaseUnitTest --stacktrace
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: unit-test-results
-          path: app/build/reports/tests/testReleaseUnitTest
+          path: app/build/reports/tests/testDebugUnitTest
           retention-days: 7
 
       - name: Rename artifacts
