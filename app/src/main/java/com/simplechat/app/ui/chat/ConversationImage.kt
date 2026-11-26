@@ -47,6 +47,18 @@ object ConversationImage {
     data class Turn(val text: String, val fromUser: Boolean)
 
     /**
+     * 长图的最大高度（像素）。
+     *
+     * 1080 × 16000 的 ARGB_8888 位图约 66 MB，已经是中低端机能稳住的上限。
+     * 再长就可能 OOM —— 而分享长图失败只该提示一句，不该把整个 App 杀掉。
+     * 纯函数，单测钉住边界。
+     */
+    internal const val MaxBitmapHeight = 16_000
+
+    internal fun bitmapHeight(measured: Int): Int? =
+        if (measured > MaxBitmapHeight) null else measured.coerceAtLeast(320)
+
+    /**
      * 画图并返回文件。失败返回 null（磁盘满、内存不足都算）——
      * 调用方据此提示一句「生成长图失败」，而不是崩掉。
      */
@@ -92,7 +104,9 @@ object ConversationImage {
         blocks.forEach { (_, layout) -> height += layout.height + BUBBLE_PADDING * 2 + GAP }
         height += PADDING
 
-        val bitmap = Bitmap.createBitmap(WIDTH, height.coerceAtLeast(320), Bitmap.Config.ARGB_8888)
+        // 超长对话直接放弃：建 bitmap 之前就挡住，别让 OOM 威胁到整个进程
+        val bitmapHeight = bitmapHeight(height) ?: return null
+        val bitmap = Bitmap.createBitmap(WIDTH, bitmapHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.drawColor(background)
 
@@ -144,10 +158,14 @@ object ConversationImage {
 
         val dir = File(context.cacheDir, "share").apply { mkdirs() }
         val file = File(dir, "chat-${System.currentTimeMillis()}.png")
-        FileOutputStream(file).use { out ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        try {
+            FileOutputStream(file).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+        } finally {
+            // compress 抛异常时也要归还 native 内存，否则要等 GC 才回收
+            bitmap.recycle()
         }
-        bitmap.recycle()
 
         // 只保留最近几张：分享完就不需要了，攒着会一直占 cache
         dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(5)?.forEach { it.delete() }

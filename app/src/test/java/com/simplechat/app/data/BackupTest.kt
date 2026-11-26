@@ -1,5 +1,6 @@
 package com.simplechat.app.data
 
+import com.simplechat.app.db.CompactionEntity
 import com.simplechat.app.db.MessageEntity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -176,5 +177,71 @@ class BackupTest {
 
         val decoded = backupJson.decodeFromString<BackupFile>(text)
         assertEquals("设定.md", decoded.conversations.single().messages.first().attachments.single().name)
+    }
+
+    // ── 压缩摘要 ─────────────────────────────────────────────
+
+    private fun sampleCompaction() = CompactionEntity(
+        id = "cp1",
+        conversationId = "c1",
+        throughMessageId = "m2",
+        summary = "前面讨论的是旅行计划。",
+        createdAt = 1_700_000_010_000,
+        updatedAt = 1_700_000_020_000,
+    )
+
+    @Test
+    fun `compaction summary survives the backup round trip`() {
+        val entity = sampleCompaction()
+        val conversation = sampleFile().conversations.single().copy(compactions = listOf(entity.toBackup()))
+        val file = sampleFile().copy(conversations = listOf(conversation))
+
+        val decoded = backupJson.decodeFromString<BackupFile>(backupJson.encodeToString(file))
+        val restored = decoded.conversations.single().compactions.single().toEntity("c1")
+
+        assertEquals(entity, restored)
+    }
+
+    @Test
+    fun `old backups without compactions still load`() {
+        // 模拟上一版导出：一个带摘要的会话序列化后，把整个 compactions 字段删掉。
+        // BackupCompaction 是扁平对象（没有嵌套 []），所以 [^]]* 足够安全。
+        val conversation = sampleFile().conversations.single().copy(
+            compactions = listOf(sampleCompaction().toBackup()),
+        )
+        val withCompaction = backupJson.encodeToString(sampleFile().copy(conversations = listOf(conversation)))
+        val oldText = withCompaction.replace(Regex(",\\s*\"compactions\":\\s*\\[[^]]*\\]"), "")
+
+        assertTrue("测试夹具应当确实删掉了字段", !oldText.contains("\"compactions\""))
+        val decoded = backupJson.decodeFromString<BackupFile>(oldText)
+
+        assertEquals(emptyList<BackupCompaction>(), decoded.conversations.single().compactions)
+    }
+
+    @Test
+    fun `only restorable compactions are imported`() {
+        val good = sampleCompaction().toBackup()
+        val blank = good.copy(id = "cp2", summary = "   ")
+        val orphan = good.copy(id = "cp3", throughMessageId = "missing")
+        val oversized = good.copy(id = "cp4", summary = "x".repeat(MaxCompactionSummaryChars + 1))
+
+        val kept = listOf(good, blank, orphan, oversized).restorable(setOf("m1", "m2"))
+
+        assertEquals(listOf(good), kept)
+    }
+
+    @Test
+    fun `fresh ids remap compaction id and boundary together`() {
+        val conversation = sampleFile().conversations.single().copy(
+            compactions = listOf(sampleCompaction().toBackup()),
+        )
+
+        val copy = conversation.withFreshIds("c2")
+
+        assertEquals("c2", copy.id)
+        assertEquals("c2#m2", copy.compactions.single().throughMessageId)
+        assertEquals("c2#cp1", copy.compactions.single().id)
+        assertEquals(listOf("c2#m2"), copy.compactions.restorable(setOf("c2#m2")).map { it.throughMessageId })
+        assertTrue(copy.compactions.restorable(setOf("m2")).isEmpty())
     }
 }

@@ -84,7 +84,9 @@ internal class OwnBackupStream private constructor(
             }
         }
         val header = backupJson.decodeFromJsonElement(BackupConversation.serializer(), JsonObject(fields))
-        return ImportSession(header, expectedMessages = count, opening = opening, discard = {
+        // 摘要在会话头里（不在 messages 数组里），上面已经读进 header 了。
+        return ImportSession(header, expectedMessages = count, opening = opening,
+            compactions = header.compactions, discard = {
             createdImages.forEach { naming.discardImage?.invoke(it) }
         }) { sink ->
             file.reader(Charsets.UTF_8).buffered().use { reader ->

@@ -1,15 +1,23 @@
 package com.simplechat.app
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.simplechat.app.data.AppLanguage
@@ -64,6 +72,13 @@ class MainActivity : ComponentActivity() {
         val container = (application as App).container
         val store = container.settingsStore
 
+        /*
+         * 冷启动也要上锁：进程被系统杀掉后重新进来，`onStop` 那次 lock() 早就随进程没了，
+         * 早先 onCreate 直接显示会话内容 —— 等于每次进程重启都能绕过应用锁。
+         * App.kt 已经同步读过一次设置，这里拿到的是磁盘真值，不是未初始化的 null。
+         */
+        if (store.lastKnown?.appLock == true) AppLock.lock()
+
         // 通知点进来：交给 UI 层去开那个会话（见 PendingOpen 的说明）
         handleOpenIntent(intent)
 
@@ -71,6 +86,8 @@ class MainActivity : ComponentActivity() {
         val systemFontScale = resources.configuration.fontScale.coerceAtLeast(0.01f)
 
         setContent {
+            RequestNotificationPermission()
+
             val stored by settingsStore.flow.collectAsStateWithLifecycle(
                 initialValue = null,
             )
@@ -178,5 +195,26 @@ class MainActivity : ComponentActivity() {
         val conversationId = intent?.getStringExtra(CompletionNotifier.EXTRA_CONVERSATION_ID) ?: return
         val messageId = intent.getStringExtra(CompletionNotifier.EXTRA_MESSAGE_ID)
         PendingOpen.post(conversationId, messageId)
+    }
+}
+
+/**
+ * Android 13+ 的通知运行时权限。
+ *
+ * 清单里声明 `POST_NOTIFICATIONS` 只是「允许申请」：不申请的话系统不会弹窗，
+ * 「回复已生成」和通知栏的回复/继续按钮全都出不来。这个分支的后台生成依赖它，
+ * 所以冷启动问一次；用户拒绝不影响生成本身，系统自己会记住拒绝状态。
+ */
+@Composable
+private fun RequestNotificationPermission() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+    val context = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 }

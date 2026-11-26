@@ -1,5 +1,6 @@
 package com.simplechat.app.data
 
+import com.simplechat.app.db.CompactionEntity
 import com.simplechat.app.db.ConversationEntity
 import com.simplechat.app.db.MessageEntity
 import com.simplechat.app.db.PresetEntity
@@ -64,6 +65,15 @@ data class BackupConversation(
     /** 挂载的预设 id，按拼接顺序。 */
     val enabledPresetIds: List<String> = emptyList(),
     val messages: List<BackupMessage> = emptyList(),
+    /**
+     * 上下文压缩摘要。
+     *
+     * 摘要只改变「发给模型的历史」：本地消息一条不少，所以它和消息一样是会话状态。
+     * 以前备份不带这一列，恢复后压缩就没了，用户以为还在压缩、实际每次都发全量 ——
+     * token 用量翻倍还看不出原因。旧备份没有这个字段，读进来是空列表；
+     * 老版本 App 读到新备份会忽略它（`ignoreUnknownKeys = true`），不用升版本号。
+     */
+    val compactions: List<BackupCompaction> = emptyList(),
 )
 
 @Serializable
@@ -107,6 +117,21 @@ data class BackupMessage(
     val createdAt: Long,
 )
 
+/**
+ * 一条压缩摘要的备份表示。
+ *
+ * `throughMessageId` 指向**备份里真实导出**的那条消息：导入时拿它核对边界还在不在，
+ * 边界没落地（被回收站挡住 / 换 id 没同步）的摘要宁可丢掉，也不能挂上一条永远不生效的记录。
+ */
+@Serializable
+data class BackupCompaction(
+    val id: String,
+    val throughMessageId: String,
+    val summary: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+)
+
 @Serializable
 data class BackupPreset(
     val id: String,
@@ -122,6 +147,7 @@ data class BackupPreset(
 internal fun ConversationEntity.toBackup(
     messages: List<MessageEntity>,
     presetIds: List<String>,
+    compactions: List<CompactionEntity> = emptyList(),
 ): BackupConversation = BackupConversation(
     id = id,
     title = title,
@@ -135,7 +161,41 @@ internal fun ConversationEntity.toBackup(
     updatedAt = updatedAt,
     enabledPresetIds = presetIds,
     messages = messages.map { it.toBackup() },
+    compactions = compactions.map { it.toBackup() },
 )
+
+internal fun CompactionEntity.toBackup(): BackupCompaction = BackupCompaction(
+    id = id,
+    throughMessageId = throughMessageId,
+    summary = summary,
+    createdAt = createdAt,
+    updatedAt = updatedAt,
+)
+
+internal fun BackupCompaction.toEntity(conversationId: String): CompactionEntity = CompactionEntity(
+    id = id,
+    conversationId = conversationId,
+    throughMessageId = throughMessageId,
+    summary = summary,
+    createdAt = createdAt,
+    updatedAt = updatedAt,
+)
+
+/** 摘要上限：与生成侧的截断阈值保持一致，挡住手工改坏的备份把内存撑爆。 */
+internal const val MaxCompactionSummaryChars = 262_144
+
+/**
+ * 只留下真能生效的摘要：正文非空、不超上限，且边界消息确实落了地。
+ *
+ * 抽成纯函数是为了钉死「导入了一条永远不生效的摘要」这条退化路径：
+ * 界面上看不到压缩，请求也不会变短，用户还以为备份恢复了。
+ */
+internal fun List<BackupCompaction>.restorable(messageIds: Set<String>): List<BackupCompaction> =
+    filter {
+        it.summary.isNotBlank() &&
+            it.summary.length <= MaxCompactionSummaryChars &&
+            it.throughMessageId in messageIds
+    }
 
 internal fun PresetEntity.toBackup(): BackupPreset = BackupPreset(
     id = id,
@@ -297,6 +357,11 @@ internal fun BackupConversation.withFreshIds(newId: String): BackupConversation 
     return copy(
         id = newId,
         messages = messages.map { it.copy(id = remap(it.id), parentId = remap(it.parentId)) },
+        // 摘要主键和边界消息一起换：否则同一个 id 再导入一次会 upsert 到原会话上，
+        // 把别人的摘要搬走；边界指向的还是旧消息，摘要也永远不生效。
+        compactions = compactions.map {
+            it.copy(id = remap(it.id), throughMessageId = remap(it.throughMessageId))
+        },
     )
 }
 

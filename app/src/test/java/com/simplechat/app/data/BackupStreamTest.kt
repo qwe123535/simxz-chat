@@ -13,6 +13,7 @@ class BackupStreamTest {
     private val header = BackupConversation(
         id = "c1", title = "中文\"标题", mode = "CREATIVE", createdAt = 123, updatedAt = 456,
         pinned = true, pinnedAt = 456, enabledPresetIds = listOf("preset"),
+        compactions = listOf(BackupCompaction("cp1", "b", "摘要", 100, 200)),
     )
 
     @Test
@@ -32,6 +33,8 @@ class BackupStreamTest {
         }
         val restored = backupJson.decodeFromString<BackupFile>(writer.toString())
         assertEquals(BackupFile(exportedAt = 999, conversations = listOf(header.copy(messages = messages), empty), presets = listOf(preset)), restored)
+        // 摘要在会话头里，必须跟消息一起从流式备份里出来
+        assertEquals("摘要", restored.conversations.first().compactions.single().summary)
     }
 
     @Test
@@ -65,6 +68,7 @@ class BackupStreamTest {
             ZipFile(file).use { zip ->
                 val restored = ChatArchive.readBackupJson { name -> zip.getInputStream(zip.getEntry(name)).use { it.readBytes() } }
                 assertEquals("正文", restored!!.conversations.single().messages.single().content)
+                assertEquals("cp1", restored.conversations.single().compactions.single().id)
                 assertEquals("# 中文 😀", zip.getInputStream(zip.getEntry("markdown/0001-测试.md")).reader().use { it.readText() })
             }
         } finally { file.delete() }

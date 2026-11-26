@@ -870,7 +870,13 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
                 else listOfNotNull(conversations.findById(onlyConversation))
             check(onlyConversation == null || rows.isNotEmpty()) { "Conversation no longer exists" }
             val total = rows.sumOf { messages.countFor(it.id) }
-            val headers = rows.map { it.toBackup(emptyList(), getEnabledPresetIds(it.id)) }
+            val headers = rows.map { row ->
+                row.toBackup(
+                    messages = emptyList(),
+                    presetIds = getEnabledPresetIds(row.id),
+                    compactions = compactionDao.getFor(row.id),
+                )
+            }
             val linkedPresetIds = headers.flatMap { it.enabledPresetIds }.toSet()
             val presetRows = presets.getAll().filter { onlyConversation == null || it.id in linkedPresetIds }.map { it.toBackup() }
             var written = 0
@@ -1000,7 +1006,13 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
             val rows = conversations.getAllRaw()
             val exportedAt = System.currentTimeMillis()
             val presetRows = presets.getAll().map { it.toBackup() }
-            val headers = rows.map { row -> row.toBackup(emptyList(), getEnabledPresetIds(row.id)) }
+            val headers = rows.map { row ->
+                row.toBackup(
+                    messages = emptyList(),
+                    presetIds = getEnabledPresetIds(row.id),
+                    compactions = compactionDao.getFor(row.id),
+                )
+            }
             val totalMessages = rows.sumOf { messages.countFor(it.id) }
             var written = 0
             var documentsWritten = 0
@@ -1071,6 +1083,7 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
                         .orEmpty()
                         .sortedBy { it.sortOrder }
                         .map { it.presetId },
+                    compactions = compactionDao.getFor(row.id),
                 )
             },
             presets = presets.getAll().map { it.toBackup() },
@@ -1093,6 +1106,7 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
                     presetIds = conversationPresets.getFor(conversationId)
                         .sortedBy { it.sortOrder }
                         .map { it.presetId },
+                    compactions = compactionDao.getFor(conversationId),
                 ),
             ),
             // 单会话导出**不带全局预设** —— 导入方的预设库里未必有这些 id，
@@ -1478,7 +1492,9 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
                         opening = conversation.messages
                             .firstOrNull { it.role == "user" }
                             ?.content
-                            ?.take(SameConversationProbeChars)) { sink ->
+                            ?.take(SameConversationProbeChars),
+                        compactions = conversation.compactions,
+                    ) { sink ->
                         conversation.messages.forEach { sink(it) }
                     })
                 }
@@ -1727,6 +1743,9 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
         session.expectedMessages?.let { check(received == it && written == it) { "Message count mismatch: $received/$written/$it" } }
         check(messages.countFor(conversation.id) == written) { "Stored message count mismatch" }
 
+        // 摘要走会话头部，不占消息配额；边界必须真的落地，否则这条摘要永远不生效。
+        writeCompactions(conversation.id, session.compactions, existing, remapId)
+
         // 恢复挂载的预设（顺序有意义：拼接顺序会影响模型对主次的判断）
         writePresetLinks(conversation.id, conversation.enabledPresetIds)
         /*
@@ -1739,6 +1758,30 @@ class ChatRepository(private val db: AppDatabase, private val context: Context) 
             )
         }
         return StreamedOutcome(skipped = false, messages = written, targetId = conversation.id)
+    }
+
+    /**
+     * 写入备份里的压缩摘要。
+     *
+     * 这不是"多写一张表"那么简单：摘要的边界是消息 id，而「同名新命名」会把消息整段换 id。
+     * 所以边界/主键必须跟消息一起重映射；对不上任何落地消息的摘要直接丢弃，
+     * 留着也不会生效，只会让用户以为压缩还在。整段跑在调用方的事务里。
+     */
+    private suspend fun writeCompactions(
+        conversationId: String,
+        compactions: List<BackupCompaction>,
+        landedMessageIds: Set<String>,
+        remapId: ((String) -> String)?,
+    ) {
+        val mapped = compactions.map { raw ->
+            if (remapId == null) raw else raw.copy(
+                id = remapId(raw.id),
+                throughMessageId = remapId(raw.throughMessageId),
+            )
+        }
+        mapped.restorable(landedMessageIds).forEach { compaction ->
+            compactionDao.upsert(compaction.toEntity(conversationId))
+        }
     }
 
     /**

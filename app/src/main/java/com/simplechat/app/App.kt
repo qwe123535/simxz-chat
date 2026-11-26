@@ -12,7 +12,9 @@ import com.simplechat.app.net.SseClient
 import com.simplechat.app.net.anthropic.AnthropicApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 
@@ -34,6 +36,24 @@ class App : Application() {
         Res.init(this)
         container = AppContainer(this)
         com.simplechat.app.data.StartupTrace.mark(this, "app.container")
+
+        /*
+         * 几个进程级开关必须在第一个界面 / 第一条网络请求之前从磁盘取到真值。
+         * 早先它们只在 ChatViewModel 构造时才同步，导致两个问题：
+         * ① 引导页在 ViewModel 之前就能发请求，用户关掉的明文 HTTP 开关被默认值放行；
+         * ② 通知/后台保活在冷启动时拿到默认 true，与用户设置不符。
+         * DataStore 的第一次读取很快（就是一次文件读），放在主线程这里最稳。
+         */
+        val boot = runCatching {
+            runBlocking { container.settingsStore.flow.first() }
+        }.getOrNull()
+        if (boot != null) {
+            com.simplechat.app.net.NetworkPolicy.allowAnyHttp = boot.allowAnyHttp
+            com.simplechat.app.data.BackgroundGeneration.enabled = boot.generationNotification
+            com.simplechat.app.data.BackgroundGeneration.keepAwake = boot.keepAliveWakeLock
+            com.simplechat.app.data.BackgroundGeneration.silentAudio = boot.keepAliveFakeAudio
+        }
+
         // 「后台继续生成」的前台服务需要 application context（见 BackgroundGeneration）
         com.simplechat.app.data.BackgroundGeneration.install(this)
 

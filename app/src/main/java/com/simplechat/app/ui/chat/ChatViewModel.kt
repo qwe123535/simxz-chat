@@ -525,9 +525,8 @@ class ChatViewModel(
         }
         // 通知栏带进来的动作（回复 / 继续生成）
         viewModelScope.launch {
+            // Channel 里的每个动作都会单独投递一次，不再手动 consume（那会再取走一条）
             PendingChatAction.pending.collect { action ->
-                if (action == null) return@collect
-                PendingChatAction.consume() ?: return@collect
                 handlePendingAction(action)
             }
         }

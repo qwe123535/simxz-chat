@@ -146,6 +146,25 @@
 
 ---
 
+## ✅ v1.0.6 修复（相对 v1.0.5）
+
+- [x] **压缩摘要进备份**：`BackupConversation.compactions` + 导入时按落地消息核对边界，
+      同名副本连摘要主键一起换。以前备份不带摘要，恢复后每次都发全量历史，token 翻倍。
+- [x] **孤儿图片回收不再误删在用附件**：`referencedNames()` 取 `messages.attachments` 与
+      `attachment_refs` 两处引用的并集。以前只看正文列，只登记在引用表里的图会被当垃圾删掉。
+- [x] **Android 13+ 通知权限**：冷启动申请 `POST_NOTIFICATIONS`，否则通知回复 / 继续生成
+      和前台服务在这些系统上全是哑的。
+- [x] **关掉生成通知后不再弹完成通知**：`notifyDone()` 尊重 `enabled`。
+- [x] **进程级设置冷启动预载**：`App.onCreate` 从 DataStore 读一次真值灌进
+      `NetworkPolicy.allowAnyHttp` / `BackgroundGeneration.*`，堵住引导页在 ViewModel 之前
+      发请求时默认放行明文 HTTP 的窗口。
+- [x] **应用锁冷启动生效**：`onCreate` 按磁盘真值上锁，进程被杀重启不再绕过。
+- [x] **长图分享不再 OOM**：超过 16000px 直接放弃；`compress` 异常也回收 bitmap。
+- [x] **通知动作不丢**：`PendingChatAction` 从单槽 StateFlow 换成 Channel 队列，连点两次
+      都能按序执行。
+
+---
+
 ## 🚫 明确不做
 
 - 多图查看器翻页、工具调用（客户端可执行的那种；服务端搜索工具是另一回事，已支持）。

@@ -56,7 +56,10 @@ object BackgroundGeneration {
      */
     fun notifyDone(conversationId: String, messageId: String?, title: String, preview: String) {
         val context = appContext ?: return
-        if (AppForeground.visible) return
+        // 用户关掉「生成通知」后不该再收到完成通知。早先只检查了前台可见性，
+        // 于是关了设置仍然弹 —— 设置形同虚设。进程级 enabled 在 App.onCreate
+        // 已从磁盘灌入真值，冷启动也不会退回默认 true。
+        if (!enabled || AppForeground.visible) return
         CompletionNotifier.show(context, conversationId, messageId, title, preview)
     }
 

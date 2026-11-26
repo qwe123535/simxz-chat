@@ -1,8 +1,8 @@
 package com.simplechat.app.data
 
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.receiveAsFlow
 
 /**
  * 从通知栏带进来的一次操作。
@@ -11,8 +11,10 @@ import kotlinx.coroutines.flow.asStateFlow
  * 因为真正发请求的是 `ChatViewModel` 里的协程，广播接收器跑完就结束了，
  * 它没法自己发起一轮流式请求。
  *
- * 用 `StateFlow` 而不是 `SharedFlow`：接收器可能在 ViewModel 还没创建时就把动作放下了
- * （冷启动场景），状态留着，ViewModel 起来后还能读到。
+ * 用 Channel 而不是 StateFlow：早先是一个单槽，用户 quick 连点两次（或某些 ROM
+ * 把广播投递了两遍），第二个动作会在 ViewModel 收集之前覆盖第一个，消息就丢了。
+ * `Channel.UNLIMITED` 保证每个动作都排着队，冷启动放在 ViewModel 之前也不会丢 ——
+ * receiveAsFlow 会一直等到消费者出现。
  */
 object PendingChatAction {
 
@@ -24,18 +26,19 @@ object PendingChatAction {
         val continueGeneration: Boolean,
     )
 
-    private val _pending = MutableStateFlow<Action?>(null)
+    private val channel = Channel<Action>(Channel.UNLIMITED)
 
-    val pending: StateFlow<Action?> = _pending.asStateFlow()
+    val pending: Flow<Action> = channel.receiveAsFlow()
 
     fun post(action: Action) {
-        _pending.value = action
+        channel.trySend(action)
     }
 
-    /** 取走并清空。取走之后同一个动作不会再被执行第二次。 */
-    fun consume(): Action? {
-        val action = _pending.value
-        _pending.value = null
-        return action
-    }
+    /**
+     * 取走一个动作。取走之后同一个动作不会再被执行第二次。
+     *
+     * 保留这个方法给"手动消费"的调用方（如启动链路里的兜底），
+     * ViewModel 的 collector 直接收 [pending] 里的值，不必再手动 consume。
+     */
+    suspend fun consume(): Action? = channel.receiveCatching().getOrNull()
 }

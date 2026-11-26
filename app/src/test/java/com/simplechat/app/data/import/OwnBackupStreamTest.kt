@@ -35,7 +35,8 @@ class OwnBackupStreamTest {
         val dir = java.nio.file.Files.createTempDirectory("own-stream-").toFile()
         val file = File(dir, "backup.json")
         val headers = listOf(
-            BackupConversation("c", "Title", "CREATIVE", createdAt = 1, updatedAt = 2, enabledPresetIds = listOf("p")),
+            BackupConversation("c", "Title", "CREATIVE", createdAt = 1, updatedAt = 2, enabledPresetIds = listOf("p"),
+                compactions = listOf(BackupCompaction("cp", "m", "摘要", 1, 2))),
             BackupConversation("empty", "Empty", "CREATIVE", createdAt = 1, updatedAt = 2),
         )
         val bytes = ByteArray(1024 * 1024) { (it % 251).toByte() }
@@ -58,6 +59,7 @@ class OwnBackupStreamTest {
             var windows = 0
             stream.forEachSession { session ->
                 windows++
+                if (session.header.id == "c") assertEquals(1, session.compactions.size)
                 session.forEachMessage { received += it }
             }
             assertEquals(2, windows)

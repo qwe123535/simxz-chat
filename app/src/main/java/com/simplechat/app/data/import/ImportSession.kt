@@ -1,5 +1,6 @@
 package com.simplechat.app.data.import
 
+import com.simplechat.app.data.BackupCompaction
 import com.simplechat.app.data.BackupConversation
 import com.simplechat.app.data.BackupMessage
 import com.simplechat.app.data.BackupPreset
@@ -39,6 +40,8 @@ internal class ImportSession(
      * `null` = 来源给不出正文（空会话 / 格式没有正文字段），判重退回"只看标题"。
      */
     val opening: String? = null,
+    /** 压缩摘要随会话头部一起读入，不跟着消息流走。 */
+    val compactions: List<BackupCompaction> = emptyList(),
     val discard: () -> Unit = {},
     private val emitMessages: suspend (sink: suspend (BackupMessage) -> Unit) -> Unit,
 ) {

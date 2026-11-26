@@ -96,12 +96,22 @@ object StorageUsage {
         freed.coerceAtLeast(0L)
     }
 
-    /** 被任何一条消息引用的落盘文件名。 */
+    /**
+     * 被任何一条消息引用的落盘文件名。
+     *
+     * 两处真相必须**取并集**：`messages.attachments` 是正文里的引用；
+     * `attachment_refs` 是导入 / 分叉时单独登记的那份（为了删会话时不去读几 MB 的大列）。
+     * 只看前者会把"引用只登记在附件表里"的图当成孤儿删掉 —— 那是用户还在看的图片，
+     * 数据丢失比留几张孤儿文件严重得多，所以宁可多留，也不能少算引用。
+     */
     private suspend fun referencedNames(context: Context, db: AppDatabase): Set<String> =
-        db.messageDao().allAttachmentBlobs()
-            .flatMap { Attachments.decode(it) }
-            .mapNotNull { it.path?.takeIf { path -> path.isNotBlank() } }
-            .toSet()
+        (
+            db.messageDao().allAttachmentBlobs()
+                .flatMap { Attachments.decode(it) }
+                .mapNotNull { it.path?.takeIf { path -> path.isNotBlank() } } +
+                db.attachmentRefDao().allPaths()
+                    .mapNotNull { it.takeIf { path -> path.isNotBlank() } }
+            ).toSet()
 
     // ── 启动期孤儿回收 ────────────────────────────────────────
 
